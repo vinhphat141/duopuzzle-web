@@ -7,6 +7,7 @@ export interface Profile {
   total_xp: number;
   current_streak: number;
   role: 'player' | 'admin';
+  is_onboarded?: boolean;
   updated_at: string;
 }
 

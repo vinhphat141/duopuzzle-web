@@ -22,12 +22,14 @@ function PlayLevelContent() {
   const [status, setStatus] = useState<'idle' | 'checking' | 'correct' | 'wrong'>('idle');
   const [revealedAnswer, setRevealedAnswer] = useState<string | null>(null);
   const [isFinished, setIsFinished] = useState(false);
+  const [savingProgress, setSavingProgress] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const loadLevelData = async () => {
       const [{ data: lvl }, { data: safeQs }] = await Promise.all([
-        supabase.from('levels').select('*').eq('id', levelId).single(),
+        supabase.from('levels').select('*').eq('id', levelId).maybeSingle(),
         supabase.rpc('get_safe_questions_by_level', { p_level_id: levelId }),
       ]);
 
@@ -37,7 +39,7 @@ function PlayLevelContent() {
     };
 
     if (levelId) loadLevelData();
-  }, [levelId]);
+  }, [levelId, supabase]);
 
   const currentQuestion = questions[currentIndex];
   const progressPercent = questions.length > 0 ? (currentIndex / questions.length) * 100 : 0;
@@ -66,6 +68,64 @@ function PlayLevelContent() {
     }
   };
 
+  const persistCompletion = async () => {
+    setSavingProgress(true);
+    setSaveError(null);
+
+    const xpReward = level?.xp_reward ?? 20;
+    const { data: { user } } = await supabase.auth.getUser();
+
+    if (user) {
+      // Đảm bảo hồ sơ tồn tại trước khi lưu tiến độ (chống lỗi 409)
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!prof) {
+        await supabase.from('profiles').upsert(
+          {
+            id: user.id,
+            username: user.email?.split('@')[0] || `Player_${user.id.slice(0, 6)}`,
+            avatar_url: 'preset:owl',
+          },
+          { onConflict: 'id' }
+        );
+      }
+
+      const { data: existing } = await supabase
+        .from('user_progress')
+        .select('level_id')
+        .eq('user_id', user.id)
+        .eq('level_id', levelId)
+        .maybeSingle();
+
+      if (!existing) {
+        const { error: insertErr } = await supabase.from('user_progress').insert({
+          user_id: user.id,
+          level_id: levelId,
+          stars: hearts,
+        });
+
+        if (insertErr) {
+          setSaveError(`Chưa lưu được tiến độ: ${insertErr.message}`);
+          setSavingProgress(false);
+          return;
+        }
+
+        const { error: xpErr } = await supabase.rpc('award_xp', { xp_to_add: xpReward });
+        if (xpErr) {
+          setSaveError(`Đã mở khóa màn mới nhưng chưa cộng XP: ${xpErr.message}`);
+        }
+      }
+    } else {
+      saveGuestLevelComplete(levelId, xpReward);
+    }
+
+    setSavingProgress(false);
+  };
+
   const handleNext = async () => {
     if (currentIndex + 1 < questions.length) {
       setCurrentIndex((prev) => prev + 1);
@@ -73,28 +133,7 @@ function PlayLevelContent() {
       setRevealedAnswer(null);
     } else {
       setIsFinished(true);
-      const xpReward = level?.xp_reward ?? 20;
-      const { data: { user } } = await supabase.auth.getUser();
-
-      if (user) {
-        const { data: existing } = await supabase
-          .from('user_progress')
-          .select('level_id')
-          .eq('user_id', user.id)
-          .eq('level_id', levelId)
-          .maybeSingle();
-
-        if (!existing) {
-          await supabase.from('user_progress').insert({
-            user_id: user.id,
-            level_id: levelId,
-            stars: hearts,
-          });
-          await supabase.rpc('award_xp', { xp_to_add: xpReward });
-        }
-      } else {
-        saveGuestLevelComplete(levelId, xpReward);
-      }
+      await persistCompletion();
     }
   };
 
@@ -117,13 +156,13 @@ function PlayLevelContent() {
         <div className="flex gap-3">
           <button
             onClick={() => router.push('/')}
-            className="px-6 py-3 rounded-2xl font-bold text-slate-600 bg-slate-200 hover:bg-slate-300 transition"
+            className="px-6 py-3 rounded-2xl font-bold text-slate-600 bg-slate-200 hover:bg-slate-300 transition cursor-pointer"
           >
             Về bản đồ
           </button>
           <button
             onClick={() => window.location.reload()}
-            className="px-6 py-3 rounded-2xl font-bold text-white bg-emerald-500 border-b-4 border-emerald-700 hover:bg-emerald-600 transition"
+            className="px-6 py-3 rounded-2xl font-bold text-white bg-emerald-500 border-b-4 border-emerald-700 hover:bg-emerald-600 transition cursor-pointer"
           >
             Chơi lại
           </button>
@@ -143,11 +182,21 @@ function PlayLevelContent() {
           <p className="text-xs font-extrabold uppercase text-slate-400">Phần thưởng nhận được</p>
           <p className="text-2xl font-black text-amber-500 mt-1">+{level?.xp_reward ?? 20} XP</p>
         </div>
+
+        {saveError && (
+          <div className="max-w-md p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm font-semibold text-rose-600">
+            {saveError}
+          </div>
+        )}
+
         <button
-          onClick={() => router.push('/')}
-          className="px-10 py-3.5 rounded-2xl font-extrabold text-white bg-emerald-500 border-b-4 border-emerald-700 hover:bg-emerald-600 transition"
+          disabled={savingProgress}
+          onClick={() => {
+            window.location.href = '/';
+          }}
+          className="px-10 py-3.5 rounded-2xl font-extrabold text-white bg-emerald-500 disabled:bg-slate-300 disabled:border-slate-400 border-b-4 border-emerald-700 hover:bg-emerald-600 transition cursor-pointer"
         >
-          TIẾP TỤC HÀNH TRÌNH
+          {savingProgress ? 'ĐANG LƯU TIẾN ĐỘ...' : 'TIẾP TỤC HÀNH TRÌNH'}
         </button>
       </div>
     );
@@ -158,7 +207,7 @@ function PlayLevelContent() {
       <div className="max-w-3xl w-full mx-auto px-4 pt-6 flex items-center gap-4">
         <button
           onClick={() => router.push('/')}
-          className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-200 transition"
+          className="p-2 text-slate-400 hover:text-slate-600 rounded-xl hover:bg-slate-200 transition cursor-pointer"
         >
           <X className="w-6 h-6" />
         </button>
@@ -222,7 +271,7 @@ function PlayLevelContent() {
               </div>
               <button
                 onClick={handleNext}
-                className="w-full sm:w-auto flex items-center justify-center gap-2 px-8 py-3 bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold rounded-2xl border-b-4 border-emerald-700 transition"
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-8 py-3 bg-emerald-500 hover:bg-emerald-600 text-white font-extrabold rounded-2xl border-b-4 border-emerald-700 transition cursor-pointer"
               >
                 <span>TIẾP TỤC</span>
                 <ArrowRight className="w-5 h-5" />
@@ -241,7 +290,7 @@ function PlayLevelContent() {
               </div>
               <button
                 onClick={() => setStatus('idle')}
-                className="w-full sm:w-auto px-8 py-3 bg-rose-500 hover:bg-rose-600 text-white font-extrabold rounded-2xl border-b-4 border-rose-700 transition"
+                className="w-full sm:w-auto px-8 py-3 bg-rose-500 hover:bg-rose-600 text-white font-extrabold rounded-2xl border-b-4 border-rose-700 transition cursor-pointer"
               >
                 THỬ LẠI
               </button>

@@ -6,9 +6,12 @@ import { Flame, Zap, Trophy, Swords, ShieldCheck, LogOut, User } from 'lucide-re
 import { createClient } from '@/lib/supabase/client';
 import { Profile } from '@/types/database';
 import { getGuestProgress } from '@/lib/utils/guestStorage';
+import AvatarBadge from '@/components/shared/AvatarBadge';
 
 export default function Navbar() {
   const supabase = createClient();
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [fallbackName, setFallbackName] = useState('Người chơi');
   const [profile, setProfile] = useState<Profile | null>(null);
   const [guestXp, setGuestXp] = useState(0);
 
@@ -16,23 +19,31 @@ export default function Navbar() {
     const loadUser = async () => {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
+        setIsLoggedIn(true);
+        setFallbackName(user.email?.split('@')[0] || 'Người chơi');
+
         const { data } = await supabase
           .from('profiles')
           .select('*')
           .eq('id', user.id)
-          .single();
-        if (data) setProfile(data);
+          .maybeSingle();
+
+        if (data) setProfile(data as Profile);
       } else {
+        setIsLoggedIn(false);
+        setProfile(null);
         setGuestXp(getGuestProgress().guestXp);
       }
     };
     loadUser();
-  }, []);
+  }, [supabase]);
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
     window.location.href = '/';
   };
+
+  const displayName = profile?.username || fallbackName;
 
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b-2 border-slate-200">
@@ -47,6 +58,7 @@ export default function Navbar() {
         <nav className="flex items-center gap-2 sm:gap-4">
           <Link
             href="/arena"
+            prefetch={false}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-bold text-sm text-sky-600 bg-sky-50 hover:bg-sky-100 border border-sky-200 transition"
           >
             <Swords className="w-4 h-4" />
@@ -64,6 +76,7 @@ export default function Navbar() {
           {profile?.role === 'admin' && (
             <Link
               href="/admin"
+              prefetch={false}
               className="flex items-center gap-1 px-3 py-1.5 rounded-xl font-bold text-sm text-purple-600 bg-purple-50 hover:bg-purple-100 border border-purple-200 transition"
             >
               <ShieldCheck className="w-4 h-4" />
@@ -80,18 +93,25 @@ export default function Navbar() {
 
           <div className="flex items-center gap-1 text-amber-500 font-extrabold text-sm" title="Điểm kinh nghiệm XP">
             <Zap className="w-5 h-5 fill-amber-400" />
-            <span>{profile ? profile.total_xp : guestXp}</span>
+            <span>{isLoggedIn ? (profile?.total_xp ?? 0) : guestXp}</span>
           </div>
 
-          {profile ? (
+          {isLoggedIn ? (
             <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
-              <span className="text-sm font-bold text-slate-700 hidden md:inline max-w-[110px] truncate">
-                {profile.username}
-              </span>
+              <Link
+                href="/profile"
+                title="Chỉnh sửa hồ sơ"
+                className="flex items-center gap-2 px-1.5 py-1 rounded-xl hover:bg-slate-100 transition"
+              >
+                <AvatarBadge username={displayName} avatarUrl={profile?.avatar_url} size="sm" />
+                <span className="text-sm font-bold text-slate-700 hidden md:inline max-w-[110px] truncate">
+                  {displayName}
+                </span>
+              </Link>
               <button
                 onClick={handleLogout}
                 title="Đăng xuất"
-                className="p-2 text-slate-400 hover:text-rose-500 rounded-lg hover:bg-slate-100 transition"
+                className="p-2 text-slate-400 hover:text-rose-500 rounded-lg hover:bg-slate-100 transition cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
               </button>

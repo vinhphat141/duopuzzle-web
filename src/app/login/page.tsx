@@ -25,11 +25,16 @@ export default function LoginPage() {
       stars: 3,
     }));
 
-    await supabase.from('user_progress').upsert(rows, { onConflict: 'user_id,level_id' });
-    if (guest.guestXp > 0) {
-      await supabase.rpc('award_xp', { xp_to_add: guest.guestXp });
+    const { error } = await supabase
+      .from('user_progress')
+      .upsert(rows, { onConflict: 'user_id,level_id' });
+
+    if (!error) {
+      if (guest.guestXp > 0) {
+        await supabase.rpc('award_xp', { xp_to_add: guest.guestXp });
+      }
+      clearGuestProgress();
     }
-    clearGuestProgress();
   };
 
   const handleEmailAuth = async (e: React.FormEvent) => {
@@ -52,9 +57,8 @@ export default function LoginPage() {
       if (error) {
         setMessage({ type: 'error', text: error.message });
       } else if (data.session && data.user) {
-        // Khi đã tắt Confirm email trên Supabase, tài khoản được đăng nhập ngay
         await syncGuestDataToAccount(data.user.id);
-        window.location.href = '/';
+        window.location.href = '/profile?onboarding=1';
         return;
       } else {
         setMessage({
@@ -75,7 +79,13 @@ export default function LoginPage() {
         });
       } else if (data.user) {
         await syncGuestDataToAccount(data.user.id);
-        window.location.href = '/';
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('is_onboarded')
+          .eq('id', data.user.id)
+          .maybeSingle();
+
+        window.location.href = profile?.is_onboarded ? '/' : '/profile?onboarding=1';
         return;
       }
     }
@@ -95,7 +105,7 @@ export default function LoginPage() {
     if (error) {
       setMessage({
         type: 'error',
-        text: 'Đăng nhập Google chưa được bật trên Supabase. Vui lòng dùng Email/Mật khẩu hoặc cấu hình Google OAuth.',
+        text: 'Đăng nhập Google chưa được bật trên Supabase. Vui lòng dùng Email/Mật khẩu.',
       });
     }
   };
