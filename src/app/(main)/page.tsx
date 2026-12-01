@@ -17,8 +17,8 @@ export default function HomePage() {
   useEffect(() => {
     const fetchData = async () => {
       const [{ data: chapData }, { data: lvlData }, { data: { user } }] = await Promise.all([
-        supabase.from('chapters').select('*').order('order_index'),
-        supabase.from('levels').select('*').order('order_index'),
+        supabase.from('chapters').select('*').eq('is_active', true).order('order_index'),
+        supabase.from('levels').select('*').eq('is_active', true).order('order_index'),
         supabase.auth.getUser(),
       ]);
 

@@ -23,22 +23,34 @@ export async function middleware(request: NextRequest) {
     }
   );
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const pathname = request.nextUrl.pathname;
+  const isAdminRoute = pathname.startsWith('/admin');
+  const isTeacherRoute = pathname.startsWith('/teacher');
 
-  if (request.nextUrl.pathname.startsWith('/admin')) {
+  if (isAdminRoute || isTeacherRoute) {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
     if (!user) {
       return NextResponse.redirect(new URL('/login', request.url));
     }
 
     const { data: profile } = await supabase
       .from('profiles')
-      .select('role')
+      .select('role, is_active')
       .eq('id', user.id)
-      .single();
+      .maybeSingle();
 
-    if (profile?.role !== 'admin') {
+    if (!profile || profile.is_active === false) {
+      return NextResponse.redirect(new URL('/?blocked=1', request.url));
+    }
+
+    if (isAdminRoute && profile.role !== 'admin') {
+      return NextResponse.redirect(new URL('/', request.url));
+    }
+
+    if (isTeacherRoute && !['admin', 'teacher'].includes(profile.role)) {
       return NextResponse.redirect(new URL('/', request.url));
     }
   }
@@ -47,5 +59,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/admin/:path*'],
+  matcher: ['/admin/:path*', '/teacher/:path*'],
 };
