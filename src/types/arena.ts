@@ -10,6 +10,7 @@ export interface ArenaRoom {
   question_ids: number[];
   duration_seconds: number;
   started_at: string | null;
+  seats?: Record<string, string>;
   created_at: string;
 }
 

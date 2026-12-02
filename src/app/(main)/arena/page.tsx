@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { useRouter } from 'next/navigation';
+import React, { useEffect, useMemo, useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import { Swords, Zap, Users, KeyRound, PlusCircle, Bot, Trophy } from 'lucide-react';
 import Navbar from '@/components/shared/Navbar';
 import { createClient } from '@/lib/supabase/client';
@@ -9,11 +9,41 @@ import { getOrCreateGuestIdentity } from '@/lib/utils/arenaBots';
 import { ArenaRoom } from '@/types/arena';
 
 export default function ArenaLobbyEntryPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const router = useRouter();
+  const pathname = usePathname();
+
   const [roomCode, setRoomCode] = useState('');
   const [busyAction, setBusyAction] = useState<'quick' | 'create' | 'join' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Luôn nhả khóa nút khi quay lại trang /arena (xử lý Next.js Router Cache & bfcache)
+  useEffect(() => {
+    if (pathname === '/arena') {
+      setBusyAction(null);
+      setErrorMsg(null);
+    }
+  }, [pathname]);
+
+  useEffect(() => {
+    const resetBusy = () => setBusyAction(null);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setBusyAction(null);
+      }
+    };
+
+    window.addEventListener('pageshow', resetBusy);
+    window.addEventListener('focus', resetBusy);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      setBusyAction(null);
+      window.removeEventListener('pageshow', resetBusy);
+      window.removeEventListener('focus', resetBusy);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   const resolveActorId = async (): Promise<string> => {
     const {
@@ -26,41 +56,49 @@ export default function ArenaLobbyEntryPage() {
   const handleQuickMatch = async () => {
     setBusyAction('quick');
     setErrorMsg(null);
-    const actorId = await resolveActorId();
+    try {
+      const actorId = await resolveActorId();
+      const { data, error } = await supabase.rpc('quick_match_arena', {
+        p_player_id: actorId,
+      });
 
-    const { data, error } = await supabase.rpc('quick_match_arena', {
-      p_player_id: actorId,
-    });
+      if (error || !data) {
+        setErrorMsg(error?.message || 'Không thể ghép phòng lúc này. Hãy thử lại.');
+        setBusyAction(null);
+        return;
+      }
 
-    if (error || !data) {
-      setErrorMsg(error?.message || 'Không thể ghép phòng lúc này. Hãy thử lại.');
+      const room = data as ArenaRoom;
+      router.push(`/arena/${room.id}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối khi tìm phòng.');
       setBusyAction(null);
-      return;
     }
-
-    const room = data as ArenaRoom;
-    router.push(`/arena/${room.id}`);
   };
 
   const handleCreatePrivateRoom = async () => {
     setBusyAction('create');
     setErrorMsg(null);
-    const actorId = await resolveActorId();
+    try {
+      const actorId = await resolveActorId();
+      const { data, error } = await supabase.rpc('create_arena_room', {
+        p_host_id: actorId,
+        p_is_public: false,
+        p_question_count: 12,
+      });
 
-    const { data, error } = await supabase.rpc('create_arena_room', {
-      p_host_id: actorId,
-      p_is_public: false,
-      p_question_count: 12,
-    });
+      if (error || !data) {
+        setErrorMsg(error?.message || 'Không thể tạo phòng mới.');
+        setBusyAction(null);
+        return;
+      }
 
-    if (error || !data) {
-      setErrorMsg(error?.message || 'Không thể tạo phòng mới.');
+      const room = data as ArenaRoom;
+      router.push(`/arena/${room.id}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối khi tạo phòng.');
       setBusyAction(null);
-      return;
     }
-
-    const room = data as ArenaRoom;
-    router.push(`/arena/${room.id}`);
   };
 
   const handleJoinByCode = async (e: React.FormEvent) => {
@@ -73,25 +111,29 @@ export default function ArenaLobbyEntryPage() {
 
     setBusyAction('join');
     setErrorMsg(null);
+    try {
+      const { data, error } = await supabase.rpc('join_arena_by_code', {
+        p_room_code: cleaned,
+      });
 
-    const { data, error } = await supabase.rpc('join_arena_by_code', {
-      p_room_code: cleaned,
-    });
+      if (error) {
+        setErrorMsg(error.message);
+        setBusyAction(null);
+        return;
+      }
 
-    if (error) {
-      setErrorMsg(error.message);
+      const room = data as ArenaRoom | null;
+      if (!room || !room.id) {
+        setErrorMsg(`Không tìm thấy phòng với mã "${cleaned}".`);
+        setBusyAction(null);
+        return;
+      }
+
+      router.push(`/arena/${room.id}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối khi vào phòng.');
       setBusyAction(null);
-      return;
     }
-
-    const room = data as ArenaRoom | null;
-    if (!room || !room.id) {
-      setErrorMsg(`Không tìm thấy phòng với mã "${cleaned}".`);
-      setBusyAction(null);
-      return;
-    }
-
-    router.push(`/arena/${room.id}`);
   };
 
   return (

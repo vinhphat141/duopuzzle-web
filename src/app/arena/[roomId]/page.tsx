@@ -51,6 +51,18 @@ interface PresencePayload {
   finishedAll: boolean;
 }
 
+interface ClaimSeatResponse {
+  seat: number;
+  seats: Record<string, string>;
+}
+
+function findSeatForPlayer(seatsObj: Record<string, string>, playerId: string): number | null {
+  for (const [seatKey, pid] of Object.entries(seatsObj)) {
+    if (pid === playerId) return Number(seatKey);
+  }
+  return null;
+}
+
 function ArenaRoomContent() {
   const params = useParams();
   const router = useRouter();
@@ -62,6 +74,9 @@ function ArenaRoomContent() {
   const [phase, setPhase] = useState<'waiting' | 'playing' | 'finished'>('waiting');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Sơ đồ ghế tập trung từ PostgreSQL (Single Source of Truth)
+  const [seats, setSeats] = useState<Record<string, string>>({});
 
   // Người chơi thật (Presence) & Bot (Host quản lý + Broadcast)
   const [humans, setHumans] = useState<ArenaParticipant[]>([]);
@@ -83,6 +98,7 @@ function ArenaRoomContent() {
   const [copiedCode, setCopiedCode] = useState(false);
   const [fillingBots, setFillingBots] = useState(false);
   const [startingMatch, setStartingMatch] = useState(false);
+  const [leavingRoom, setLeavingRoom] = useState(false);
   const [claimedXp, setClaimedXp] = useState<number | null>(null);
   const [deskFeedbackMap, setDeskFeedbackMap] = useState<Record<string, DeskFeedbackEvent>>({});
   const [emojiMap, setEmojiMap] = useState<Record<string, FloatingEmojiEvent>>({});
@@ -90,11 +106,12 @@ function ArenaRoomContent() {
   // Refs tránh stale closure trong Realtime & Timer
   const channelRef = useRef<RealtimeChannel | null>(null);
   const joinedAtRef = useRef<number>(Date.now());
+  const seatsRef = useRef<Record<string, string>>({});
   const botsRef = useRef<ArenaParticipant[]>([]);
   const humansRef = useRef<ArenaParticipant[]>([]);
   const phaseRef = useRef<'waiting' | 'playing' | 'finished'>('waiting');
   const isHostRef = useRef<boolean>(false);
-  const roomRef = useRef<ArenaRoom | null>(null);
+  const releasedExplicitlyRef = useRef<boolean>(false);
   const botNextActionRef = useRef<Record<string, number>>({});
   const myStateRef = useRef({
     seat: 0,
@@ -105,6 +122,9 @@ function ArenaRoomContent() {
   });
 
   useEffect(() => {
+    seatsRef.current = seats;
+  }, [seats]);
+  useEffect(() => {
     botsRef.current = bots;
   }, [bots]);
   useEffect(() => {
@@ -113,11 +133,8 @@ function ArenaRoomContent() {
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
-  useEffect(() => {
-    roomRef.current = room;
-  }, [room]);
 
-  // Xác định Chủ phòng hiện tại (tự động chuyển nếu Host cũ rời phòng)
+  // Xác định Chủ phòng hiện tại (tự chuyển nếu Host cũ thoát)
   const effectiveHostId = useMemo(() => {
     if (humans.length === 0) return room?.host_id || '';
     if (room?.host_id && humans.some((h) => h.id === room.host_id)) {
@@ -135,7 +152,7 @@ function ArenaRoomContent() {
     isHostRef.current = isHost;
   }, [isHost]);
 
-  // Đồng bộ chuyển host về DB nếu Host cũ đã thoát
+  // Đồng bộ chuyển host về DB nếu Host cũ đã rời đi
   useEffect(() => {
     if (isHost && room && identity && room.host_id !== identity.id) {
       supabase.rpc('transfer_arena_host', {
@@ -146,12 +163,21 @@ function ArenaRoomContent() {
     }
   }, [isHost, room, identity, supabase]);
 
-  // Gộp danh sách người thật + Bot
+  // Gộp danh sách người thật (lấy đúng vị trí bàn từ `seats` DB) + Bot
   const allParticipants = useMemo(() => {
-    const humanSeats = new Set(humans.map((h) => h.seat));
-    const safeBots = bots.filter((b) => !humanSeats.has(b.seat));
-    return [...humans, ...safeBots];
-  }, [humans, bots]);
+    const resolvedHumans = humans.map((h) => {
+      const dbSeat = findSeatForPlayer(seats, h.id);
+      return dbSeat !== null ? { ...h, seat: dbSeat } : h;
+    });
+
+    const occupiedByHumans = new Set<number>([
+      ...resolvedHumans.map((h) => h.seat),
+      ...Object.keys(seats).map(Number),
+    ]);
+
+    const safeBots = bots.filter((b) => !occupiedByHumans.has(b.seat));
+    return [...resolvedHumans, ...safeBots];
+  }, [humans, bots, seats]);
 
   const triggerDeskFeedback = useCallback(
     (participantId: string, kind: 'correct' | 'wrong', points?: number) => {
@@ -198,6 +224,48 @@ function ArenaRoomContent() {
     });
   }, []);
 
+  const applySyncedSeats = useCallback(
+    (latestSeats: Record<string, string>, currentUserId?: string) => {
+      seatsRef.current = latestSeats;
+      setSeats(latestSeats);
+
+      if (currentUserId) {
+        const assigned = findSeatForPlayer(latestSeats, currentUserId);
+        if (assigned !== null) {
+          myStateRef.current.seat = assigned;
+          setMySeat(assigned);
+        }
+      }
+
+      // Nếu là Host: cho Bot rời bàn ngay nếu ghế đó vừa được người thật nhận trong DB
+      if (isHostRef.current && botsRef.current.length > 0) {
+        const dbSeatNums = new Set(Object.keys(latestSeats).map(Number));
+        const humanCount = Math.max(humansRef.current.length, dbSeatNums.size);
+        let cleaned = botsRef.current.filter((b) => !dbSeatNums.has(b.seat));
+        const maxBotsAllowed = Math.max(0, 10 - humanCount);
+        if (cleaned.length > maxBotsAllowed) {
+          cleaned = cleaned.slice(0, maxBotsAllowed);
+        }
+        if (cleaned.length !== botsRef.current.length) {
+          broadcastBots(cleaned);
+        }
+      }
+    },
+    [broadcastBots]
+  );
+
+  const broadcastSeats = useCallback(
+    (latestSeats: Record<string, string>, currentUserId?: string) => {
+      applySyncedSeats(latestSeats, currentUserId);
+      channelRef.current?.send({
+        type: 'broadcast',
+        event: 'seats_sync',
+        payload: { seats: latestSeats },
+      });
+    },
+    [applySyncedSeats]
+  );
+
   const trackPresence = useCallback(
     async (
       idObj: LocalPlayerIdentity,
@@ -223,7 +291,7 @@ function ArenaRoomContent() {
     []
   );
 
-  // 1. Tải thông tin người chơi + phòng đấu
+  // 1. Tải thông tin người chơi + phòng đấu + CHỐT GHẾ NGUYÊN TỬ TRÊN DATABASE
   useEffect(() => {
     let active = true;
     const init = async () => {
@@ -264,6 +332,33 @@ function ArenaRoomContent() {
       }
 
       const loadedRoom = roomData as ArenaRoom;
+
+      // Gọi RPC khóa hàng trên PostgreSQL để nhận đúng 1 bàn duy nhất (không bao giờ trùng)
+      const { data: seatRes, error: seatErr } = await supabase.rpc('claim_arena_seat', {
+        p_room_id: loadedRoom.id,
+        p_player_id: idObj.id,
+        p_preferred_seat: null,
+      });
+
+      if (!active) return;
+
+      if (seatErr || !seatRes) {
+        setErrorMsg(seatErr?.message || 'Không thể xếp chỗ ngồi trong phòng.');
+        setLoading(false);
+        return;
+      }
+
+      const claimed = seatRes as ClaimSeatResponse;
+      if (claimed.seat < 0) {
+        setErrorMsg('Phòng học này đã đủ 10 người chơi thật. Hãy tìm phòng khác nhé!');
+        setLoading(false);
+        return;
+      }
+
+      myStateRef.current.seat = claimed.seat;
+      seatsRef.current = claimed.seats || {};
+      setMySeat(claimed.seat);
+      setSeats(claimed.seats || {});
       setIdentity(idObj);
       setRoom(loadedRoom);
 
@@ -293,11 +388,15 @@ function ArenaRoomContent() {
     };
   }, [roomId, supabase]);
 
-  // 2. Kết nối Supabase Realtime (Presence + Broadcast)
-  useEffect(() => {
-    if (!identity || !room) return;
+  const loadedRoomId = room?.id ?? null;
 
-    const channel = supabase.channel(`arena_classroom_${room.id}`, {
+  // 2. Kết nối Supabase Realtime (Presence báo online/điểm số + Broadcast đồng bộ sơ đồ ghế)
+  useEffect(() => {
+    if (!identity || !loadedRoomId) return;
+
+    releasedExplicitlyRef.current = false;
+
+    const channel = supabase.channel(`arena_classroom_${loadedRoomId}`, {
       config: {
         presence: { key: identity.id },
         broadcast: { self: false },
@@ -312,11 +411,12 @@ function ArenaRoomContent() {
       Object.values(state).forEach((entries) => {
         const latest = entries[entries.length - 1];
         if (latest) {
+          const dbSeat = findSeatForPlayer(seatsRef.current, latest.id);
           list.push({
             id: latest.id,
             username: latest.username,
             avatar_url: latest.avatar_url,
-            seat: latest.seat,
+            seat: dbSeat !== null ? dbSeat : latest.seat,
             isBot: false,
             score: latest.score ?? 0,
             correctCount: latest.correctCount ?? 0,
@@ -331,10 +431,13 @@ function ArenaRoomContent() {
       humansRef.current = list;
       setHumans(list);
 
-      // Nếu đang là Host: Bot tự động đứng dậy nhường chỗ khi trùng ghế hoặc vượt 10 người
+      // Nếu đang là Host: Bot tự động đứng dậy nhường chỗ khi có người thật chiếm ghế
       if (isHostRef.current && botsRef.current.length > 0) {
-        const humanSeatSet = new Set(list.map((h) => h.seat));
-        let cleaned = botsRef.current.filter((b) => !humanSeatSet.has(b.seat));
+        const occupied = new Set<number>([
+          ...list.map((h) => h.seat),
+          ...Object.keys(seatsRef.current).map(Number),
+        ]);
+        let cleaned = botsRef.current.filter((b) => !occupied.has(b.seat));
         const maxBotsAllowed = Math.max(0, 10 - list.length);
         if (cleaned.length > maxBotsAllowed) {
           cleaned = cleaned.slice(0, maxBotsAllowed);
@@ -347,8 +450,19 @@ function ArenaRoomContent() {
 
     channel
       .on('presence', { event: 'sync' }, syncPresenceList)
-      .on('presence', { event: 'join' }, () => {
-        // Host gửi lại đội hình Bot hiện tại cho người mới vào thấy ngay
+      .on('presence', { event: 'join' }, async () => {
+        // Đọc lại sơ đồ seats mới nhất từ DB để đồng bộ chắc chắn cho mọi máy
+        const { data: latestRoom } = await supabase
+          .from('rooms')
+          .select('seats')
+          .eq('id', loadedRoomId)
+          .maybeSingle();
+
+        if (latestRoom?.seats) {
+          applySyncedSeats(latestRoom.seats as Record<string, string>, identity.id);
+        }
+
+        // Host gửi lại đội hình Bot cho người mới vào thấy ngay
         if (isHostRef.current && botsRef.current.length > 0) {
           setTimeout(() => {
             channel.send({
@@ -356,7 +470,33 @@ function ArenaRoomContent() {
               event: 'bots_sync',
               payload: { bots: botsRef.current },
             });
-          }, 350);
+          }, 300);
+        }
+      })
+      .on('presence', { event: 'leave' }, async ({ key, leftPresences }) => {
+        // Khi có người tắt tab hoặc rớt mạng: Host tự giải phóng ghế của người đó trong DB
+        const firstLeftId = leftPresences?.[0]?.id;
+        const departedId =
+          key || (typeof firstLeftId === 'string' ? firstLeftId : undefined);
+        if (!departedId || !isHostRef.current) return;
+
+        // Đợi ngắn 350ms kiểm tra chắc chắn họ không phải đang reconnect lại ngay
+        setTimeout(async () => {
+          const currentPresence = channel.presenceState<PresencePayload>();
+          if (currentPresence[departedId]?.length) return;
+
+          const { data: updatedSeats } = await supabase.rpc('release_arena_seat', {
+            p_room_id: loadedRoomId,
+            p_player_id: departedId,
+          });
+          if (updatedSeats) {
+            broadcastSeats(updatedSeats as Record<string, string>, identity.id);
+          }
+        }, 350);
+      })
+      .on('broadcast', { event: 'seats_sync' }, ({ payload }) => {
+        if (payload?.seats && typeof payload.seats === 'object') {
+          applySyncedSeats(payload.seats as Record<string, string>, identity.id);
         }
       })
       .on('broadcast', { event: 'bots_sync' }, ({ payload }) => {
@@ -378,7 +518,13 @@ function ArenaRoomContent() {
         const startedAt = payload?.startedAt as string | undefined;
         const duration = Number(payload?.duration ?? 90);
         setRoom((prev) =>
-          prev ? { ...prev, status: 'playing', started_at: startedAt ?? new Date().toISOString() } : prev
+          prev
+            ? {
+                ...prev,
+                status: 'playing',
+                started_at: startedAt ?? new Date().toISOString(),
+              }
+            : prev
         );
         setQuestions([]);
         setCurrentIndex(0);
@@ -400,7 +546,7 @@ function ArenaRoomContent() {
         });
 
         const { data: qs } = await supabase.rpc('get_arena_questions', {
-          p_room_id: room.id,
+          p_room_id: loadedRoomId,
         });
         if (qs) setQuestions(qs as SafeQuestion[]);
       })
@@ -428,34 +574,38 @@ function ArenaRoomContent() {
       })
       .subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
-          // Chọn ghế trống đầu tiên chưa có người thật ngồi
-          const state = channel.presenceState<PresencePayload>();
-          const occupiedByHumans = new Set<number>();
-          Object.values(state).forEach((entries) => {
-            const latest = entries[entries.length - 1];
-            if (latest && latest.id !== identity.id) {
-              occupiedByHumans.add(latest.seat);
-            }
+          // Đã có sẵn ghế chuẩn từ DB -> track Presence ngay và phát sơ đồ ghế cho cả lớp
+          await trackPresence(identity, { seat: myStateRef.current.seat });
+          channel.send({
+            type: 'broadcast',
+            event: 'seats_sync',
+            payload: { seats: seatsRef.current },
           });
-
-          let assignedSeat = 0;
-          for (let s = 0; s < 10; s++) {
-            if (!occupiedByHumans.has(s)) {
-              assignedSeat = s;
-              break;
-            }
-          }
-
-          setMySeat(assignedSeat);
-          await trackPresence(identity, { seat: assignedSeat });
         }
       });
 
     return () => {
+      // Nếu người chơi rời trang bằng nút Back trình duyệt -> nhả ghế trong DB
+      if (!releasedExplicitlyRef.current) {
+        supabase.rpc('release_arena_seat', {
+          p_room_id: loadedRoomId,
+          p_player_id: identity.id,
+        });
+      }
       supabase.removeChannel(channel);
       channelRef.current = null;
     };
-  }, [identity, room?.id, supabase, broadcastBots, trackPresence, triggerDeskFeedback, triggerFloatingEmoji]);
+  }, [
+    identity,
+    loadedRoomId,
+    supabase,
+    applySyncedSeats,
+    broadcastBots,
+    broadcastSeats,
+    trackPresence,
+    triggerDeskFeedback,
+    triggerFloatingEmoji,
+  ]);
 
   // 3. Đồng hồ đếm ngược 90 giây khi đang thi đấu
   useEffect(() => {
@@ -562,7 +712,7 @@ function ArenaRoomContent() {
     return () => clearInterval(loop);
   }, [phase, isHost, questions.length, broadcastBots, triggerDeskFeedback]);
 
-  // 6. Tự động tính thưởng XP khi trận đấu kết thúc
+  // 6. Tính thứ hạng & nhận thưởng XP khi kết thúc
   const rankedParticipants = useMemo(() => {
     return [...allParticipants].sort(
       (a, b) => b.score - a.score || b.correctCount - a.correctCount
@@ -592,12 +742,47 @@ function ArenaRoomContent() {
   }, [phase, room, identity, myFinalRank, claimedXp, supabase]);
 
   // --- CÁC HÀNH ĐỘNG TRONG SẢNH CHỜ ---
+  const handleLeaveRoom = async () => {
+    if (leavingRoom) return;
+    setLeavingRoom(true);
+    releasedExplicitlyRef.current = true;
+
+    try {
+      if (room && identity) {
+        const { data: updatedSeats } = await supabase.rpc('release_arena_seat', {
+          p_room_id: room.id,
+          p_player_id: identity.id,
+        });
+        if (updatedSeats) {
+          channelRef.current?.send({
+            type: 'broadcast',
+            event: 'seats_sync',
+            payload: { seats: updatedSeats },
+          });
+        }
+      }
+    } finally {
+      router.push('/arena');
+    }
+  };
+
   const handleSelectEmptySeat = async (seatIdx: number) => {
-    if (!identity || phase !== 'waiting') return;
+    if (!identity || !room || phase !== 'waiting') return;
     if (allParticipants.some((p) => p.seat === seatIdx)) return;
 
-    setMySeat(seatIdx);
-    await trackPresence(identity, { seat: seatIdx });
+    const { data, error } = await supabase.rpc('claim_arena_seat', {
+      p_room_id: room.id,
+      p_player_id: identity.id,
+      p_preferred_seat: seatIdx,
+    });
+
+    if (error || !data) return;
+
+    const res = data as ClaimSeatResponse;
+    if (res.seat >= 0) {
+      broadcastSeats(res.seats, identity.id);
+      await trackPresence(identity, { seat: res.seat });
+    }
   };
 
   const handleSendEmoji = (emoji: string) => {
@@ -612,7 +797,8 @@ function ArenaRoomContent() {
 
   const handleAddOneBot = () => {
     if (!isHost || phase !== 'waiting') return;
-    const occupied = new Set([
+    const occupied = new Set<number>([
+      ...Object.keys(seatsRef.current).map(Number),
       ...humansRef.current.map((h) => h.seat),
       ...botsRef.current.map((b) => b.seat),
     ]);
@@ -631,7 +817,8 @@ function ArenaRoomContent() {
     if (!isHost || phase !== 'waiting' || fillingBots) return;
     setFillingBots(true);
 
-    const occupied = new Set([
+    const occupied = new Set<number>([
+      ...Object.keys(seatsRef.current).map(Number),
       ...humansRef.current.map((h) => h.seat),
       ...botsRef.current.map((b) => b.seat),
     ]);
@@ -640,6 +827,7 @@ function ArenaRoomContent() {
     for (const seatIdx of freeSeats) {
       if (phaseRef.current !== 'waiting') break;
       const stillOccupied =
+        String(seatIdx) in seatsRef.current ||
         humansRef.current.some((h) => h.seat === seatIdx) ||
         botsRef.current.some((b) => b.seat === seatIdx);
       if (stillOccupied) continue;
@@ -651,7 +839,6 @@ function ArenaRoomContent() {
       const newBot = createArenaBot(seatIdx, usedNames);
       broadcastBots([...botsRef.current, newBot]);
 
-      // Tạo nhịp bước vào từng bàn liên tiếp
       await new Promise((res) => setTimeout(res, 280));
     }
 
@@ -692,7 +879,6 @@ function ArenaRoomContent() {
     const startedRoom = data as ArenaRoom;
     setRoom(startedRoom);
 
-    // Reset điểm toàn bộ Bot về 0 trước khi phát lệnh bắt đầu
     const resetBots = botsRef.current.map((b) => ({
       ...b,
       score: 0,
@@ -779,7 +965,7 @@ function ArenaRoomContent() {
     });
   };
 
-  // --- CHẤM ĐIỂM CÂU TRẢ LỜI TRONG TRẬN ---
+  // --- CHẤM ĐIỂM TRONG TRẬN ---
   const currentQuestion = questions[currentIndex];
 
   const advanceQuestion = useCallback(
@@ -909,11 +1095,12 @@ function ArenaRoomContent() {
           <div className="bg-emerald-900 rounded-3xl border-4 border-amber-700 p-4 text-white shadow-md">
             <div className="flex items-center justify-between gap-2 mb-3">
               <button
-                onClick={() => router.push('/arena')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold transition cursor-pointer"
+                disabled={leavingRoom}
+                onClick={handleLeaveRoom}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 disabled:opacity-50 text-xs font-bold transition cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" />
-                <span>Rời lớp</span>
+                <span>{leavingRoom ? 'Đang rời...' : 'Rời lớp'}</span>
               </button>
 
               <span className="px-3 py-1 rounded-full bg-amber-400/20 border border-amber-300/40 text-amber-200 text-xs font-extrabold">
@@ -1166,7 +1353,6 @@ function ArenaRoomContent() {
       {/* ========================================================= */}
       {phase === 'finished' && (
         <div className="relative overflow-hidden max-w-2xl w-full mx-auto px-3 sm:px-4 py-6 pb-12 flex flex-col gap-5">
-          {/* Hiệu ứng pháo giấy đơn giản cho Top 3 */}
           {myFinalRank !== null && myFinalRank <= 3 && (
             <div className="pointer-events-none absolute inset-x-0 top-0 h-56 overflow-hidden">
               {['bg-amber-400', 'bg-emerald-400', 'bg-sky-400', 'bg-rose-400', 'bg-purple-400'].map(
@@ -1211,7 +1397,6 @@ function ArenaRoomContent() {
             )}
           </div>
 
-          {/* Bục Top 3 */}
           {rankedParticipants.length >= 3 && (
             <div className="grid grid-cols-3 gap-2 sm:gap-3 items-end pt-4">
               {[1, 0, 2].map((idx) => {
@@ -1247,7 +1432,6 @@ function ArenaRoomContent() {
             </div>
           )}
 
-          {/* Danh sách đầy đủ cả 10 bàn */}
           <div className="bg-white rounded-3xl border-2 border-slate-200 overflow-hidden shadow-sm">
             {rankedParticipants.map((p, idx) => {
               const isMe = p.id === identity.id;
@@ -1293,7 +1477,6 @@ function ArenaRoomContent() {
             })}
           </div>
 
-          {/* Nút hành động cuối trận */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {isHost && (
               <button
@@ -1307,12 +1490,13 @@ function ArenaRoomContent() {
             )}
             <button
               type="button"
-              onClick={() => router.push('/arena')}
+              disabled={leavingRoom}
+              onClick={handleLeaveRoom}
               className={`py-3.5 rounded-2xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-extrabold text-sm border-b-4 border-slate-300 transition cursor-pointer ${
                 !isHost ? 'sm:col-span-2' : ''
               }`}
             >
-              VỀ SẢNH ĐẤU
+              {leavingRoom ? 'ĐANG RỜI LỚP...' : 'VỀ SẢNH ĐẤU'}
             </button>
           </div>
         </div>

@@ -32,11 +32,26 @@ export default function ClassroomGrid({
   onSelectEmptySeat,
   onRemoveBot,
 }: ClassroomGridProps) {
-  // Ánh xạ theo số bàn 0..9
+  // Ánh xạ theo số bàn 0..9 (không bao giờ ghi đè làm ẩn mất người chơi)
   const seatMap = new Map<number, ArenaParticipant>();
-  participants.forEach((p) => {
-    if (p.seat >= 0 && p.seat < 10) {
+  const overflow: ArenaParticipant[] = [];
+
+  const ordered = [...participants].sort((a, b) => Number(a.isBot) - Number(b.isBot));
+  ordered.forEach((p) => {
+    if (p.seat >= 0 && p.seat < 10 && !seatMap.has(p.seat)) {
       seatMap.set(p.seat, p);
+    } else {
+      overflow.push(p);
+    }
+  });
+
+  // Dự phòng: nếu có xung đột trong vài mili-giây chờ mạng, đặt tạm sang bàn trống kế tiếp
+  overflow.forEach((p) => {
+    for (let s = 0; s < 10; s++) {
+      if (!seatMap.has(s)) {
+        seatMap.set(s, p);
+        break;
+      }
     }
   });
 
